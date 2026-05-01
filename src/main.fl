@@ -7,6 +7,7 @@
 (define PORT 39013)
 (define KIMDB "http://localhost:40000/api/c")
 (define JWT_SECRET "akl-secret-2026")
+(define SERVICE_NAME "akl-accounting")
 
 (define CHART_OF_ACCOUNTS [
   {:code "1000" :name "현금"        :type "asset"}
@@ -20,6 +21,17 @@
   {:code "5100" :name "비용-물품"    :type "expense"}
   {:code "5200" :name "비용-임차료"  :type "expense"}
 ])
+
+; ── 감사 로그 ────────────────────────────────────────────────────
+
+(defn log-audit [$uid $action $resource $detail]
+  (http_post "http://localhost:39006/api/audit/internal/log"
+    (json_stringify {:_serviceKey "akl-service-2026"
+                     :_serviceId  SERVICE_NAME
+                     :actorId     $uid
+                     :action      $action
+                     :resource    $resource
+                     :detail      $detail})))
 
 ; ── KimDB 헬퍼 ──────────────────────────────────────────────────
 
@@ -155,6 +167,7 @@
           (res-400 "code, name, type 필수")
           (let [[$acc (assoc (assoc $body "userId" $uid) "createdAt" (now_iso))]]
             (db-post "acc_accounts" $acc)
+            (log-audit $uid "create" (str "account/" $code) (or $name ""))
             (res-ok $acc)))))))
 
 ; ── 거래 ────────────────────────────────────────────────────────
@@ -194,6 +207,7 @@
                 [$entries (make-journal-entries $tx-id $type $amount $uid)]]
             (db-post "acc_transactions" $tx)
             (map (fn [$je] (db-post "acc_journal" $je)) $entries)
+            (log-audit $uid "create" (str "transaction/" $tx-id) (str $type " " $amount "원"))
             (res-ok (assoc $tx "journalEntries" $entries))))))))
 
 ; ── 분개 ────────────────────────────────────────────────────────
@@ -220,6 +234,7 @@
           (res-400 "transactionId, debitCode, creditCode, amount 필수")
           (let [[$je (assoc (assoc (assoc $body "id" (str "je-" (now_ms))) "userId" $uid) "createdAt" (now_iso))]]
             (db-post "acc_journal" $je)
+            (log-audit $uid "create" (str "journal/" (get $je "id")) (str $debit-code "->" $credit-code " " $amount "원"))
             (res-ok $je)))))))
 
 ; ── 리포트 ──────────────────────────────────────────────────────
@@ -287,4 +302,5 @@
 (server_get  "/api/report/summary"         "handle-get-report-summary")
 (server_get  "/api/report/by-account"      "handle-get-report-by-account")
 
+(server_get "/" (fn [$req] (server_json {:service "akl-accounting" :version "1.0.0" :description "회계 및 복식부기" :status "ok"})))
 (server_start PORT)
