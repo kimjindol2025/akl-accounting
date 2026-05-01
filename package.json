@@ -1,0 +1,8 @@
+{
+  "name": "akl-accounting",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node /home/kimjin/freelang-v11/bootstrap.js run src/main.fl",
+    "dev": "node /home/kimjin/freelang-v11/bootstrap.js run src/main.fl"
+  }
+}

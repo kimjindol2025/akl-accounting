@@ -1,0 +1,290 @@
+; ═══════════════════════════════════════════════════════════════
+; AKL Accounting — 복식부기 회계 서비스
+; FreeLang v11 | Port: 39013
+; DB: KimDB (http://localhost:40000/api/c/)
+; ═══════════════════════════════════════════════════════════════
+
+(define PORT 39013)
+(define KIMDB "http://localhost:40000/api/c")
+(define JWT_SECRET "akl-secret-2026")
+
+(define CHART_OF_ACCOUNTS [
+  {:code "1000" :name "현금"        :type "asset"}
+  {:code "1100" :name "외상매출금"   :type "asset"}
+  {:code "2000" :name "외상매입금"   :type "liability"}
+  {:code "2100" :name "부가세채무"   :type "liability"}
+  {:code "3000" :name "자본금"       :type "equity"}
+  {:code "4000" :name "매출-서비스"  :type "income"}
+  {:code "4100" :name "매출-상품"    :type "income"}
+  {:code "5000" :name "비용-급여"    :type "expense"}
+  {:code "5100" :name "비용-물품"    :type "expense"}
+  {:code "5200" :name "비용-임차료"  :type "expense"}
+])
+
+; ── KimDB 헬퍼 ──────────────────────────────────────────────────
+
+(defn db-get [$col]
+  (let [[$res (http_get (str KIMDB "/" $col))]]
+    (get (json_parse (get $res "body")) "data")))
+
+(defn db-post [$col $body]
+  (http_post
+    (str KIMDB "/" $col)
+    (json_str {:data $body})))
+
+(defn dedupe [$items $key]
+  (let [[$m (reduce
+    (fn [$acc $item] (assoc $acc (get $item $key) $item))
+    {}
+    $items)]]
+    (map (fn [$e] (get $e 1)) (map_entries $m))))
+
+; ── 인증 헬퍼 ───────────────────────────────────────────────────
+
+(defn verify-token [$token]
+  (let [[$sep1 (index-of $token "@")]
+        [$rest (substring $token (+ $sep1 1))]
+        [$sep2 (index-of $rest "@")]
+        [$uid  (substring $token 0 $sep1)]
+        [$exp-str (substring $rest 0 $sep2)]
+        [$sig (substring $rest (+ $sep2 1))]
+        [$expected (substring (str $uid $exp-str JWT_SECRET) 0 20)]]
+    (if (!= $sig $expected)
+      null
+      (let [[$exp (parse-int $exp-str)]]
+        (if (> (now_ms) $exp) null $uid)))))
+
+(defn get-uid [$req]
+  (let [[$auth (server_req_header $req "authorization")]
+        [$prefix "Bearer "]
+        [$bearer (if (and $auth (> (length $auth) (length $prefix)))
+          (substring $auth (length $prefix))
+          null)]
+        [$cookie (server_req_cookie $req "akl_token")]
+        [$token (or $bearer $cookie)]]
+    (if $token (verify-token $token) null)))
+
+; ── 응답 헬퍼 ───────────────────────────────────────────────────
+
+(defn res-ok [$data]
+  (server_json {:success true :data $data}))
+
+(defn res-400 [$msg]
+  (server_status 400 {:success false :error $msg}))
+
+(defn res-401 [$msg]
+  (server_status 401 {:success false :error $msg}))
+
+(defn res-404 [$msg]
+  (server_status 404 {:success false :error $msg}))
+
+; ── 비즈니스 로직 ───────────────────────────────────────────────
+
+(defn compute-vat [$amount]
+  (parse-int (str (/ $amount 11))))
+
+(defn find-account [$code $custom]
+  (let [[$from-custom (first (filter (fn [$a] (= (get $a "code") $code)) $custom))]
+        [$from-master (first (filter (fn [$a] (= (get $a "code") $code)) CHART_OF_ACCOUNTS))]]
+    (or $from-custom $from-master)))
+
+; 분개 단건 생성 헬퍼
+(defn make-je [$je-id $tx-id $dr $cr $amt $uid $ts]
+  (assoc (assoc (assoc (assoc (assoc (assoc
+    {:id $je-id}
+    "transactionId" $tx-id)
+    "debitCode" $dr)
+    "creditCode" $cr)
+    "amount" $amt)
+    "userId" $uid)
+    "createdAt" $ts))
+
+; 거래 타입별 자동 분개 목록 반환
+(defn make-journal-entries [$tx-id $type $amount $uid]
+  (let [[$vat (compute-vat $amount)]
+        [$ts  (now_iso)]
+        [$t1  (str "je-" (now_ms))]
+        [$t2  (str "je-" (+ (now_ms) 1))]]
+    (if (= $type "sale")
+      [(make-je $t1 $tx-id "1000" "4000" $amount $uid $ts)
+       (make-je $t2 $tx-id "1000" "2100" $vat    $uid $ts)]
+      (if (= $type "expense")
+        [(make-je $t1 $tx-id "5100" "1000" $amount $uid $ts)]
+        (if (= $type "payment")
+          [(make-je $t1 $tx-id "1000" "1100" $amount $uid $ts)]
+          (if (= $type "refund")
+            [(make-je $t1 $tx-id "4000" "1000" $amount $uid $ts)]
+            []))))))
+
+; ═══════════════════════════════════════════════════════════════
+;  핸들러
+; ═══════════════════════════════════════════════════════════════
+
+(defn handle-health [$req]
+  (res-ok {:status "ok" :service "akl-accounting" :version "1.0.0"}))
+
+; ── 계정과목 ────────────────────────────────────────────────────
+
+(defn handle-get-accounts [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$custom (dedupe (or (db-get "acc_accounts") []) "code")]]
+        (res-ok (concat CHART_OF_ACCOUNTS $custom))))))
+
+(defn handle-get-account [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$code (get (server_req_params $req) "code")]
+            [$custom (dedupe (or (db-get "acc_accounts") []) "code")]
+            [$acc (find-account $code $custom)]]
+        (if (not $acc)
+          (res-404 "계정을 찾을 수 없습니다")
+          (res-ok $acc))))))
+
+(defn handle-post-account [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$body (json_parse (server_req_body $req))]
+            [$code (get $body "code")]
+            [$name (get $body "name")]
+            [$type (get $body "type")]]
+        (if (or (not $code) (not $name) (not $type))
+          (res-400 "code, name, type 필수")
+          (let [[$acc (assoc (assoc $body "userId" $uid) "createdAt" (now_iso))]]
+            (db-post "acc_accounts" $acc)
+            (res-ok $acc)))))))
+
+; ── 거래 ────────────────────────────────────────────────────────
+
+(defn handle-get-transactions [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$all (dedupe (or (db-get "acc_transactions") []) "id")]
+            [$mine (filter (fn [$t] (= (get $t "userId") $uid)) $all)]]
+        (res-ok $mine)))))
+
+(defn handle-get-transaction [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$tx-id (get (server_req_params $req) "id")]
+            [$all (dedupe (or (db-get "acc_transactions") []) "id")]
+            [$tx (first (filter (fn [$t] (= (get $t "id") $tx-id)) $all))]]
+        (if (not $tx)
+          (res-404 "거래를 찾을 수 없습니다")
+          (let [[$all-je (or (db-get "acc_journal") [])]
+                [$entries (filter (fn [$je] (= (get $je "transactionId") $tx-id)) $all-je)]]
+            (res-ok (assoc $tx "journalEntries" $entries))))))))
+
+(defn handle-post-transaction [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$body   (json_parse (server_req_body $req))]
+            [$type   (get $body "type")]
+            [$amount (get $body "amount")]]
+        (if (or (not $type) (not $amount))
+          (res-400 "type, amount 필수")
+          (let [[$tx-id (str "tx-" (now_ms))]
+                [$tx (assoc (assoc (assoc $body "id" $tx-id) "userId" $uid) "createdAt" (now_iso))]
+                [$entries (make-journal-entries $tx-id $type $amount $uid)]]
+            (db-post "acc_transactions" $tx)
+            (map (fn [$je] (db-post "acc_journal" $je)) $entries)
+            (res-ok (assoc $tx "journalEntries" $entries))))))))
+
+; ── 분개 ────────────────────────────────────────────────────────
+
+(defn handle-get-journal [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$tx-id (get (server_req_params $req) "transactionId")]
+            [$all-je (or (db-get "acc_journal") [])]
+            [$entries (filter (fn [$je] (= (get $je "transactionId") $tx-id)) $all-je)]]
+        (res-ok $entries)))))
+
+(defn handle-post-journal [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$body        (json_parse (server_req_body $req))]
+            [$tx-id       (get $body "transactionId")]
+            [$debit-code  (get $body "debitCode")]
+            [$credit-code (get $body "creditCode")]
+            [$amount      (get $body "amount")]]
+        (if (or (not $tx-id) (not $debit-code) (not $credit-code) (not $amount))
+          (res-400 "transactionId, debitCode, creditCode, amount 필수")
+          (let [[$je (assoc (assoc (assoc $body "id" (str "je-" (now_ms))) "userId" $uid) "createdAt" (now_iso))]]
+            (db-post "acc_journal" $je)
+            (res-ok $je)))))))
+
+; ── 리포트 ──────────────────────────────────────────────────────
+
+(defn handle-get-report-summary [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$all  (dedupe (or (db-get "acc_transactions") []) "id")]
+            [$mine (filter (fn [$t] (= (get $t "userId") $uid)) $all)]
+            [$sales    (filter (fn [$t] (= (get $t "type") "sale"))    $mine)]
+            [$expenses (filter (fn [$t] (= (get $t "type") "expense")) $mine)]
+            [$refunds  (filter (fn [$t] (= (get $t "type") "refund"))  $mine)]
+            [$total-income  (reduce (fn [$s $t] (+ $s (get $t "amount"))) 0 $sales)]
+            [$total-expense (reduce (fn [$s $t] (+ $s (get $t "amount"))) 0 $expenses)]
+            [$total-refund  (reduce (fn [$s $t] (+ $s (get $t "amount"))) 0 $refunds)]
+            [$net (- (- $total-income $total-refund) $total-expense)]]
+        (res-ok {
+          :totalIncome  $total-income
+          :totalExpense $total-expense
+          :totalRefund  $total-refund
+          :netIncome    $net
+          :count (length $mine)
+        })))))
+
+(defn handle-get-report-by-account [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (not $uid)
+      (res-401 "인증이 필요합니다")
+      (let [[$my-txs (filter
+              (fn [$t] (= (get $t "userId") $uid))
+              (dedupe (or (db-get "acc_transactions") []) "id"))]
+            [$my-ids (map (fn [$t] (get $t "id")) $my-txs)]
+            [$all-je (or (db-get "acc_journal") [])]
+            [$my-je  (filter
+              (fn [$je]
+                (first (filter (fn [$id] (= (get $je "transactionId") $id)) $my-ids)))
+              $all-je)]
+            [$summary (map
+              (fn [$acc]
+                (let [[$code (get $acc "code")]
+                      [$debit  (reduce (fn [$s $je] (if (= (get $je "debitCode")  $code) (+ $s (get $je "amount")) $s)) 0 $my-je)]
+                      [$credit (reduce (fn [$s $je] (if (= (get $je "creditCode") $code) (+ $s (get $je "amount")) $s)) 0 $my-je)]]
+                  (assoc (assoc (assoc $acc "debit" $debit) "credit" $credit) "balance" (- $debit $credit))))
+              CHART_OF_ACCOUNTS)]]
+        (res-ok $summary)))))
+
+; ═══════════════════════════════════════════════════════════════
+;  라우트 등록
+; ═══════════════════════════════════════════════════════════════
+
+(server_get  "/health"                     "handle-health")
+
+(server_get  "/api/accounts"               "handle-get-accounts")
+(server_get  "/api/accounts/:code"         "handle-get-account")
+(server_post "/api/accounts"               "handle-post-account")
+
+(server_get  "/api/transactions"           "handle-get-transactions")
+(server_get  "/api/transactions/:id"       "handle-get-transaction")
+(server_post "/api/transactions"           "handle-post-transaction")
+
+(server_get  "/api/journal/:transactionId" "handle-get-journal")
+(server_post "/api/journal"                "handle-post-journal")
+
+(server_get  "/api/report/summary"         "handle-get-report-summary")
+(server_get  "/api/report/by-account"      "handle-get-report-by-account")
+
+(server_start PORT)

@@ -1,0 +1,5 @@
+data/
+*.bak
+node_modules/
+*.log
+/tmp/
